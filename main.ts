@@ -1,6 +1,6 @@
 // Nonogram solver entry for make.fun nonogram-solver-01-run-20261202.
 // Deterministic: no clock reads, no randomness. Work is budgeted in
-// deterministic units (line-solver DP state visits) per instance size tier.
+// deterministic units (line-solver DP work) per instance size tier.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -23,124 +23,103 @@ function parsePuzzle(text) {
   return { width, height, rows, cols };
 }
 
-// Exact line solver: forward/backward DP over the block automaton.
-// State (b, run): run = 0 means between blocks (next block is b);
-// run > 0 means inside block b having placed `run` filled cells.
-function makeLineSolver(clues, n, id) {
+// Block-boundary DP line solver with a pattern cache.
+// State (i, b): first b blocks placed within [0, i), cell i-1 empty or i == 0.
+function makeLineSolver(clues, n) {
   const B = clues.length;
-  let lmax = 0;
-  for (const c of clues) if (c > lmax) lmax = c;
-  const stride = lmax + 1;
-  const S = (B + 1) * stride;
-  const idx = (b, run) => b * stride + run;
-  const trans0 = new Int32Array(S).fill(-1);
-  const trans1 = new Int32Array(S).fill(-1);
-  for (let b = 0; b <= B; b++) {
-    for (let run = 0; run <= lmax; run++) {
-      const s = idx(b, run);
-      if (run === 0) {
-        trans0[s] = idx(b, 0);
-        trans1[s] = b < B ? idx(b, 1) : -1;
-      } else if (b < B && run <= clues[b]) {
-        trans0[s] = run === clues[b] ? idx(b + 1, 0) : -1;
-        trans1[s] = run < clues[b] ? idx(b, run + 1) : -1;
-      }
-    }
-  }
-  const accept = new Uint8Array(S);
-  accept[idx(B, 0)] = 1;
-  if (B > 0) accept[idx(B - 1, clues[B - 1])] = 1;
+  const L = Int32Array.from(clues);
+  const W1 = B + 1;
+  const fwd = new Uint8Array((n + 1) * W1);
+  const bwd = new Uint8Array((n + 1) * W1);
+  const prefEmpty = new Int32Array(n + 1);
+  const forced = new Int8Array(n);
+  const cache = new Map();
 
-  // vals: Int8Array(n) of UNKNOWN/EMPTY/FILLED.
-  // Returns Int8Array(n) of forced values (UNKNOWN = not forced), or null on contradiction.
-  function solve(vals, ctx) {
-    let key = null;
-    if (ctx.cache) {
-      let pat = '';
-      for (let i = 0; i < n; i++) pat += vals[i] === UNKNOWN ? '2' : vals[i] === FILLED ? '1' : '0';
-      key = id + '|' + pat;
-      const hit = ctx.cache.get(key);
-      if (hit !== undefined) {
-        ctx.ops += n;
-        return hit;
-      }
-    }
-    const fwd = new Array(n + 1);
-    fwd[0] = [idx(0, 0)];
-    for (let i = 0; i < n; i++) {
-      const cur = fwd[i];
-      const seen = new Uint8Array(S);
-      const next = [];
-      const v = vals[i];
-      for (const s of cur) {
-        ctx.ops++;
-        if (v !== FILLED) {
-          const t = trans0[s];
-          if (t >= 0 && !seen[t]) { seen[t] = 1; next.push(t); }
-        }
-        if (v !== EMPTY) {
-          const t = trans1[s];
-          if (t >= 0 && !seen[t]) { seen[t] = 1; next.push(t); }
+  function solveInner(vals, ctx) {
+    ctx.ops += (n + 1) * W1 * 2 + n * 4;
+    prefEmpty[0] = 0;
+    for (let i = 0; i < n; i++) prefEmpty[i + 1] = prefEmpty[i] + (vals[i] === EMPTY ? 1 : 0);
+    const blockFits = (s, len) => prefEmpty[s + len] - prefEmpty[s] === 0;
+    fwd.fill(0);
+    fwd[0] = 1;
+    for (let i = 0; i <= n; i++) {
+      for (let b = 0; b <= B; b++) {
+        if (!fwd[i * W1 + b]) continue;
+        if (i < n && vals[i] !== FILLED) fwd[(i + 1) * W1 + b] = 1;
+        if (b < B) {
+          const len = L[b];
+          if (i + len <= n && blockFits(i, len)) {
+            if (i + len === n) fwd[n * W1 + b + 1] = 1;
+            else if (vals[i + len] !== FILLED) fwd[(i + len + 1) * W1 + b + 1] = 1;
+          }
         }
       }
-      if (next.length === 0) {
-        if (key !== null) ctx.cache.set(key, null);
-        return null;
-      }
-      fwd[i + 1] = next;
     }
-    let anyAccept = false;
-    for (const s of fwd[n]) if (accept[s]) { anyAccept = true; break; }
-    if (!anyAccept) {
-      if (key !== null) ctx.cache.set(key, null);
-      return null;
-    }
-    const bwd = new Uint8Array((n + 1) * S);
-    for (const s of fwd[n]) if (accept[s]) bwd[n * S + s] = 1;
-    for (let i = n - 1; i >= 0; i--) {
-      const v = vals[i];
-      const base = i * S;
-      const nbase = (i + 1) * S;
-      for (const s of fwd[i]) {
-        ctx.ops++;
+    if (!fwd[n * W1 + B]) return null;
+    bwd.fill(0);
+    bwd[n * W1 + B] = 1;
+    for (let i = n; i >= 0; i--) {
+      for (let b = B; b >= 0; b--) {
+        if (i === n && b === B) continue;
         let ok = 0;
-        if (v !== FILLED) {
-          const t = trans0[s];
-          if (t >= 0 && bwd[nbase + t]) ok = 1;
+        if (i < n && vals[i] !== FILLED && bwd[(i + 1) * W1 + b]) ok = 1;
+        if (!ok && b < B) {
+          const len = L[b];
+          if (i + len <= n && blockFits(i, len)) {
+            if (i + len === n) { if (b + 1 === B) ok = 1; }
+            else if (vals[i + len] !== FILLED && bwd[(i + len + 1) * W1 + b + 1]) ok = 1;
+          }
         }
-        if (!ok && v !== EMPTY) {
-          const t = trans1[s];
-          if (t >= 0 && bwd[nbase + t]) ok = 1;
-        }
-        bwd[base + s] = ok;
+        bwd[i * W1 + b] = ok;
       }
     }
-    const forced = new Int8Array(n).fill(UNKNOWN);
     for (let i = 0; i < n; i++) {
-      const v = vals[i];
-      let can0 = false;
-      let can1 = false;
-      const nbase = (i + 1) * S;
-      for (const s of fwd[i]) {
-        if (v !== FILLED) {
-          const t = trans0[s];
-          if (t >= 0 && bwd[nbase + t]) can0 = true;
+      let canEmpty = false;
+      let canFilled = false;
+      if (vals[i] !== FILLED) {
+        for (let b = 0; b <= B && !canEmpty; b++) {
+          if (fwd[i * W1 + b] && bwd[(i + 1) * W1 + b]) canEmpty = true;
         }
-        if (v !== EMPTY) {
-          const t = trans1[s];
-          if (t >= 0 && bwd[nbase + t]) can1 = true;
+        for (let b = 0; b < B && !canEmpty; b++) {
+          const s = i - L[b];
+          if (s >= 0 && fwd[s * W1 + b] && blockFits(s, L[b]) && bwd[(i + 1) * W1 + b + 1]) canEmpty = true;
         }
-        if (can0 && can1) break;
       }
-      if (!can0 && !can1) {
-        if (key !== null) ctx.cache.set(key, null);
-        return null;
+      if (vals[i] !== EMPTY) {
+        for (let b = 0; b < B && !canFilled; b++) {
+          const len = L[b];
+          const sMin = Math.max(0, i - len + 1);
+          const sMax = Math.min(i, n - len);
+          for (let s = sMin; s <= sMax; s++) {
+            if (!fwd[s * W1 + b] || !blockFits(s, len)) continue;
+            if (s + len === n) { if (b + 1 === B) { canFilled = true; break; } }
+            else if (vals[s + len] !== FILLED && bwd[(s + len + 1) * W1 + b + 1]) { canFilled = true; break; }
+          }
+        }
       }
-      if (can0 && !can1) forced[i] = EMPTY;
-      else if (can1 && !can0) forced[i] = FILLED;
+      if (!canEmpty && !canFilled) return null;
+      forced[i] = canEmpty && canFilled ? UNKNOWN : canFilled ? FILLED : EMPTY;
     }
-    if (key !== null) ctx.cache.set(key, forced);
     return forced;
+  }
+
+  function solve(vals, ctx) {
+    let h = 2166136261;
+    for (let i = 0; i < n; i++) { h ^= vals[i] + 2; h = Math.imul(h, 16777619); }
+    const hit = cache.get(h);
+    if (hit) {
+      let same = true;
+      for (let i = 0; i < n; i++) if (hit.pat[i] !== vals[i]) { same = false; break; }
+      if (same) { ctx.ops += n; return hit.res; }
+    }
+    const res = solveInner(vals, ctx);
+    if (cache.size < 200000) {
+      cache.set(h, {
+        pat: Int8Array.from(vals.subarray ? vals.subarray(0, n) : vals),
+        res: res === null ? null : Int8Array.from(res),
+      });
+    }
+    return res;
   }
   return { solve, n };
 }
@@ -181,19 +160,18 @@ function verify(grid, p) {
 function solveInstance(p) {
   const { width, height } = p;
   const cells = width * height;
-  const rowSolvers = p.rows.map((c, y) => makeLineSolver(c, width, 'r' + y));
-  const colSolvers = p.cols.map((c, x) => makeLineSolver(c, height, 'c' + x));
+  const rowSolvers = p.rows.map((c) => makeLineSolver(c, width));
+  const colSolvers = p.cols.map((c) => makeLineSolver(c, height));
   const nLines = height + width;
+  const large = cells > 2600;
 
   let budget;
   if (cells <= 600) budget = 50000000;
   else if (cells <= 1000) budget = 80000000;
   else if (cells <= 2600) budget = 140000000;
-  else budget = 340000000;
-  const probeLimit = 100000;
+  else budget = 650000000;
 
-  const ctx = { ops: 0, budget, cache: new Map(), fallback: null };
-
+  const ctx = { ops: 0, budget, fallback: null };
   const scratchRow = new Int8Array(width);
   const scratchCol = new Int8Array(height);
 
@@ -208,9 +186,6 @@ function solveInstance(p) {
     return scratchCol;
   }
 
-  // Returns 'ok' | 'contradiction' | 'budget'.
-  // seedLines: lines to start from (null = all lines). A grid that was already
-  // propagated to a fixpoint only needs the lines of cells changed since.
   function propagate(grid, seedLines) {
     const queue = [];
     const inqueue = new Uint8Array(nLines);
@@ -288,8 +263,15 @@ function solveInstance(p) {
     return k;
   }
 
-  // Returns { status: 'solved', grid } | { status: 'contradiction' } | { status: 'budget' }.
+  function probeLimitFor(depth) {
+    if (!large) return depth <= 1 ? 100000 : 80;
+    if (depth === 0) return 300;
+    if (depth <= 2) return 150;
+    return 60;
+  }
+
   function search(grid, depth, seedLines) {
+    if (depth > 4000) return { status: 'budget' };
     let seed = seedLines;
     for (;;) {
       const r = propagate(grid, seed);
@@ -302,14 +284,13 @@ function solveInstance(p) {
         return verify(grid, p) ? { status: 'solved', grid } : { status: 'contradiction' };
       }
       const knownBefore = cells - total;
-      // Probing round. Remember the most constraining probed cell for branching.
       let progress = false;
       let changed = [];
       let bestBranch = null;
       let bestScore = -1;
-      for (const cell of candidates(grid, rowU, colU, depth <= 1 ? probeLimit : 80)) {
+      for (const cell of candidates(grid, rowU, colU, probeLimitFor(depth))) {
         if (grid[cell] !== UNKNOWN) continue;
-        ctx.ops += cells * 6; // grid clones, intersection and known-count scans
+        ctx.ops += cells * 6;
         if (ctx.ops > ctx.budget) return { status: 'budget' };
         const lines = cellLines(cell);
         const g1 = grid.slice();
@@ -322,9 +303,6 @@ function solveInstance(p) {
         const r0 = propagate(g0, lines);
         if (r0 === 'contradiction') { grid[cell] = FILLED; changed.push(cell); progress = true; continue; }
         if (r0 === 'budget') return { status: 'budget' };
-        // Cells forced the same way in both branches are forced outright.
-        // Deductions stay valid as other deductions land, so collect them all
-        // in one pass instead of restarting after each one.
         for (let i = 0; i < cells; i++) {
           if (grid[i] === UNKNOWN && g1[i] !== UNKNOWN && g1[i] === g0[i]) {
             grid[i] = g1[i];
@@ -332,17 +310,20 @@ function solveInstance(p) {
             progress = true;
           }
         }
-        const score = Math.min(countKnown(g1), countKnown(g0)) - knownBefore;
-        if (score > bestScore) { bestScore = score; bestBranch = { cell, g1, g0 }; }
+        const k1 = countKnown(g1);
+        const k0 = countKnown(g0);
+        const score = Math.min(k1, k0) - knownBefore;
+        if (score > bestScore) { bestScore = score; bestBranch = { cell, g1, g0, k1, k0 }; }
       }
       if (progress) {
         seed = [];
         for (const c of changed) for (const l of cellLines(c)) seed.push(l);
         continue;
       }
-      // Branch on the most constraining probed cell, most-forced branch first.
       if (bestBranch === null) return { status: 'contradiction' };
-      const branches = [bestBranch.g1, bestBranch.g0];
+      const branches = large && bestBranch.k0 > bestBranch.k1
+        ? [bestBranch.g0, bestBranch.g1]
+        : [bestBranch.g1, bestBranch.g0];
       for (const g of branches) {
         const res = search(g, depth + 1, []);
         if (res.status === 'solved') return res;
