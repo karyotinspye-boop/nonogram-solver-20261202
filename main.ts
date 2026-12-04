@@ -168,7 +168,7 @@ function solveInstance(p) {
   let budget;
   if (cells <= 600) budget = 50000000;
   else if (cells <= 1000) budget = 80000000;
-  else if (cells <= 2600) budget = 140000000;
+  else if (cells <= 2600) budget = 400000000;
   else budget = 650000000;
 
   const ctx = { ops: 0, budget, fallback: null };
